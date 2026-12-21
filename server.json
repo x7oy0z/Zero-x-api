@@ -1,0 +1,170 @@
+// Key system for Vercel (Express) + Upstash Redis. Stateless: every key lives in Redis, nothing is written to disk.
+const express = require("express");
+const crypto = require("crypto");
+
+const ADMIN_PIN = process.env.ADMIN_PIN || "282895"; // login needs password AND pin (override with ADMIN_PIN)
+const ADMIN = process.env.ADMIN_PASSWORD || "tee888"; // set ADMIN_PASSWORD in Vercel! the default is weak
+const R_URL = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || "").replace(/\/$/, "");
+const R_TOK = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || "";
+const DAY = 864e5, HASH = "keysystem:keys";
+
+// ---------- Redis over REST ----------
+async function rcmd(cmd) {
+  if (!R_URL || !R_TOK) throw new Error("Redis is not configured (missing UPSTASH_REDIS_REST_URL / TOKEN)");
+  const r = await fetch(R_URL, { method: "POST", headers: { Authorization: "Bearer " + R_TOK, "Content-Type": "application/json" }, body: JSON.stringify(cmd) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || "Redis HTTP " + r.status);
+  return j.result;
+}
+const parse = (s) => { try { return JSON.parse(s); } catch (e) { return null; } };
+const norm = (k) => String(k || "").trim().toLowerCase();
+async function getKey(raw) { const id = norm(raw); if (!id) return null; const v = await rcmd(["HGET", HASH, id]); return v ? parse(v) : null; }
+const putKey = (k) => rcmd(["HSET", HASH, k.key, JSON.stringify(k)]);
+async function allKeys() {
+  const r = await rcmd(["HGETALL", HASH]), out = [];
+  if (Array.isArray(r)) { for (let i = 0; i + 1 < r.length; i += 2) { const k = parse(r[i + 1]); if (k) out.push(k); } }
+  else if (r && typeof r === "object") { for (const v of Object.values(r)) { const k = typeof v === "string" ? parse(v) : v; if (k) out.push(k); } }
+  return out;
+}
+// daily snapshot (kept 30 days), taken on the first admin change of each day
+async function snapshot(force, tag) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (!force && (await rcmd(["GET", "keysystem:lastbk"])) === day) return;
+  const map = {}; (await allKeys()).forEach((k) => (map[k.key] = k));
+  const name = "keysystem:bk:" + new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z") + (tag ? "-" + tag : "");
+  await rcmd(["SET", name, JSON.stringify(map), "EX", 30 * 86400]);
+  if (!force) await rcmd(["SET", "keysystem:lastbk", day]);
+}
+const snap = (force, tag) => snapshot(force, tag).catch((e) => console.error("snapshot failed: " + e.message));
+
+// ---------- helpers ----------
+const sha = (s) => crypto.createHash("sha256").update(String(s)).digest();
+const safeEq = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
+function status(k) { if (k.revoked) return "revoked"; if (k.exp && Date.now() > k.exp) return "expired"; return "active"; }
+function gen() {
+  const L = "abcdefghijklmnopqrstuvwxyz", g = (n) => Array.from({ length: n }, () => L[crypto.randomInt(26)]).join("");
+  return [g(7), g(6), g(7)].join("-");
+}
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((e) => {
+  console.error(e); res.status(500).json({ error: "Server error", valid: false, message: "Server error" });
+});
+function limit(max) {
+  return ah(async (req, res, next) => {
+    const k = "keysystem:rl:" + req.ip + ":" + req.path + ":" + Math.floor(Date.now() / 60000);
+    const n = await rcmd(["INCR", k]);
+    if (n === 1) await rcmd(["EXPIRE", k, 120]);
+    if (n > max) return res.status(429).json({ valid: false, error: "Too many requests", message: "Too many requests" });
+    next();
+  });
+}
+const admin = ah(async (req, res, next) => {
+  const fk = "keysystem:fail:" + req.ip;
+  if ((parseInt(await rcmd(["GET", fk]), 10) || 0) >= 10) return res.status(429).json({ error: "Too many wrong attempts. Try again in 15 minutes." });
+  const okPw = safeEq(req.get("x-admin-password") || "", ADMIN), okPin = safeEq(req.get("x-admin-pin") || "", ADMIN_PIN);
+  if (!(okPw && okPin)) {
+    const n = await rcmd(["INCR", fk]);
+    if (n === 1) await rcmd(["EXPIRE", fk, 900]);
+    return res.status(401).json({ error: "Wrong password or PIN" });
+  }
+  next();
+});
+
+const app = express();
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "4mb" }));
+
+// ---------- public ----------
+app.get("/check", limit(30), ah(async (req, res) => {
+  const k = await getKey(req.query.key), hwid = String(req.query.hwid || "").slice(0, 200);
+  if (!k) return res.json({ valid: false, message: "Key not found" });
+  const s = status(k);
+  if (s !== "active") return res.json({ valid: false, message: s === "revoked" ? "Key revoked" : "Key expired" });
+  if (!hwid) return res.json({ valid: false, message: "Missing HWID" });
+  let changed = false;
+  if (!k.hwid) { k.hwid = hwid; changed = true; }
+  else if (k.hwid !== hwid) return res.json({ valid: false, message: "Key is bound to another device" });
+  if (!k.used) { k.used = Date.now(); changed = true; }
+  if (k.days > 0 && !k.exp) { k.exp = Date.now() + k.days * DAY; changed = true; } // countdown starts on first run
+  if (changed) await putKey(k);
+  res.json({ valid: true, message: "ok", expires: k.exp ? Math.floor(k.exp / 1000) : 0, left: k.exp ? Math.max(0, Math.floor((k.exp - Date.now()) / 1000)) : 0 });
+}));
+
+app.get("/api/status", limit(30), ah(async (req, res) => {
+  const k = await getKey(req.query.key);
+  if (!k) return res.json({ found: false });
+  res.json({ found: true, status: status(k), exp: k.exp, days: k.days || 0, created: k.created, used: k.used || 0, bound: !!k.hwid });
+}));
+
+// ---------- admin ----------
+app.get("/api/keys", limit(60), admin, ah(async (req, res) => {
+  res.json((await allKeys()).map((k) => ({ ...k, status: status(k) })));
+}));
+
+app.post("/api/keys", limit(60), admin, ah(async (req, res) => {
+  const days = Math.max(0, Math.min(3650, parseInt(req.body.days, 10) || 0));
+  const count = Math.max(1, Math.min(50, parseInt(req.body.count, 10) || 1));
+  const startNow = !!req.body.startNow;
+  await snap();
+  const created = [], args = ["HSET", HASH];
+  for (let i = 0; i < count; i++) {
+    const key = gen();
+    const now = Date.now(), sn = startNow && days > 0; // startNow: countdown begins at creation, otherwise on first script run
+    args.push(key, JSON.stringify({ key, created: now, days, exp: sn ? now + days * DAY : 0, revoked: false, hwid: "", used: sn ? now : 0 }));
+    created.push(key);
+  }
+  await rcmd(args);
+  res.json({ created });
+}));
+
+const mutate = (fn) => ah(async (req, res) => {
+  const k = await getKey(req.body.key);
+  if (!k) return res.status(404).json({ error: "Key not found" });
+  const err = fn(k, req.body);
+  if (err) return res.status(400).json({ error: err });
+  await putKey(k);
+  res.json({ ok: true, exp: k.exp, days: k.days });
+});
+app.post("/api/revoke", limit(60), admin, mutate((k) => { k.revoked = !k.revoked; }));
+app.post("/api/reset-hwid", limit(60), admin, mutate((k) => { k.hwid = ""; }));
+app.post("/api/extend", limit(60), admin, mutate((k, b) => {
+  const n = Math.floor(+b.days);
+  if (!(n >= 1 && n <= 3650)) return "Days must be between 1 and 3650";
+  if (k.days > 0 && !k.exp) k.days += n;                          // not started yet: lengthen the duration
+  else if (k.exp) k.exp = Math.max(k.exp, Date.now()) + n * DAY;  // running or expired: add time
+  else return "Lifetime keys cannot be extended";
+}));
+app.post("/api/delete", limit(60), admin, ah(async (req, res) => {
+  await snap();
+  await rcmd(["HDEL", HASH, norm(req.body.key)]);
+  res.json({ ok: true });
+}));
+
+app.get("/api/backup", limit(10), admin, ah(async (req, res) => {
+  const map = {}; (await allKeys()).forEach((k) => (map[k.key] = k));
+  res.setHeader("Content-Disposition", 'attachment; filename="keys-backup.json"');
+  res.json(map);
+}));
+app.get("/api/backups", limit(30), admin, ah(async (req, res) => res.json((await rcmd(["KEYS", "keysystem:bk:*"])).sort().reverse())));
+app.post("/api/restore", limit(5), admin, ah(async (req, res) => {
+  const src = req.body && req.body.keys ? req.body.keys : req.body;
+  if (!src || typeof src !== "object" || Array.isArray(src)) return res.status(400).json({ error: "Invalid file format" });
+  const out = {};
+  for (const id of Object.keys(src)) {
+    const k = src[id], lid = id.toLowerCase();
+    if (!k || typeof k !== "object" || String(k.key).toLowerCase() !== lid || typeof k.created !== "number" || typeof k.exp !== "number")
+      return res.status(400).json({ error: "Invalid key data: " + id.slice(0, 40) });
+    out[lid] = { key: lid, created: k.created, exp: k.exp, days: +k.days || 0, revoked: !!k.revoked, hwid: String(k.hwid || "").slice(0, 200), used: +k.used || 0 };
+  }
+  await snapshot(true, "pre-restore");
+  await rcmd(["DEL", HASH]);
+  const ids = Object.keys(out);
+  for (let i = 0; i < ids.length; i += 100) await rcmd(["HSET", HASH].concat(...ids.slice(i, i + 100).map((id) => [id, JSON.stringify(out[id])])));
+  res.json({ ok: true, count: ids.length });
+}));
+
+module.exports = app; // Vercel runs the exported app
+if (require.main === module) { // local: ADMIN_PASSWORD=... UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... node server.js
+  const port = process.env.PORT || 3000;
+  app.use(express.static(require("path").join(__dirname, "public")));
+  app.listen(port, () => console.log("Ready on http://localhost:" + port));
+}
